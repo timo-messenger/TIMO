@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">TIMO</string>
+    <string name="title_activity_main">TIMO</string>
+    <string name="package_name">com.bogdan.timo</string>
+    <string name="custom_url_scheme">com.bogdan.timo</string>
+</resources>

@@ -1,0 +1,22 @@
+# Секреты и настройки окружения
+.env
+.env.*
+!.env.example
+
+# Зависимости
+node_modules/
+
+# Next.js
+.next/
+out/
+
+# Vercel
+.vercel/
+
+# Системные файлы
+.DS_Store
+Thumbs.db
+
+# Временные файлы Android
+android/**/build/
+android/.gradle/
