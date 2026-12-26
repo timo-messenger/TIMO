@@ -9,6 +9,7 @@ import {
 } from "react";
 import type { Session } from "@supabase/supabase-js";
 import { supabase } from "@/lib/supabase";
+import { playSound, stopSound, stopAllSounds, saveSoundSettings } from "@/lib/timo-audio";
 
 // ТИПЫ
 
@@ -421,8 +422,8 @@ export default function Home() {
   // УВЕДОМЛЕНИЯ И ЗВУК
 
   const [soundOn, setSoundOn] = useState(true);
+  const [soundVolume, setSoundVolume] = useState(70);
   const [notifyOn, setNotifyOn] = useState(true);
-  const audioCtxRef = useRef<AudioContext | null>(null);
 
   // ИНТЕРФЕЙС
 
@@ -555,6 +556,10 @@ const ICE = {
   useEffect(() => { callRef.current = call; }, [call]);
 
   useEffect(() => {
+    return () => stopAllSounds();
+  }, []);
+
+  useEffect(() => {
     if (chatNotice) {
       const t = setTimeout(() => setChatNotice(""), 3000);
       return () => clearTimeout(t);
@@ -616,29 +621,11 @@ const ICE = {
     })();
   }, [session]);
 
-  // ЗВУК УВЕДОМЛЕНИЯ
-
-  function playBeep() {
-    if (!soundOn) return;
-    try {
-      audioCtxRef.current ??= new AudioContext();
-      const ctx = audioCtxRef.current;
-      if (ctx.state === "suspended") ctx.resume().catch(() => {});
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.frequency.value = 660;
-      gain.gain.setValueAtTime(0.12, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.35);
-    } catch {}
-  }
+  // ФИРМЕННЫЕ ЗВУКИ TIMO
 
   function notifyNewMessage(chatName: string, text: string) {
     if (document.visibilityState === "visible") return;
-    playBeep();
+    if (soundOn) playSound("messageIn");
     if (notifyOn && typeof Notification !== "undefined" && Notification.permission === "granted") {
       new Notification(`TIMO · ${chatName}`, { body: text });
     }
@@ -700,7 +687,21 @@ const ICE = {
     } catch {}
     try {
       const savedSound = localStorage.getItem("timo-sound");
-      if (savedSound !== null) setSoundOn(savedSound === "1");
+      if (savedSound !== null) {
+        const enabled = savedSound === "1";
+        setSoundOn(enabled);
+        saveSoundSettings({ enabled });
+      }
+      const savedAudioSettings = localStorage.getItem("timo-sound-settings");
+      if (savedAudioSettings) {
+        const parsed = JSON.parse(savedAudioSettings);
+        if (typeof parsed.volume === "number") {
+          setSoundVolume(Math.round(Math.max(0, Math.min(1, parsed.volume)) * 100));
+        }
+        if (savedSound === null && typeof parsed.enabled === "boolean") {
+          setSoundOn(parsed.enabled);
+        }
+      }
       const savedNotify = localStorage.getItem("timo-notify");
       if (savedNotify !== null) setNotifyOn(savedNotify === "1");
     } catch {}
@@ -746,7 +747,7 @@ const ICE = {
         if (callRef.current.status !== "idle") return;
         incomingRef.current = payload;
         peerUidRef.current = payload.from ?? null;
-        playBeep();
+        playSound("incomingRingtone", { loop: true, restart: true });
         setCall({
           status: "incoming",
           chatId: payload.chatId ?? null,
@@ -759,6 +760,7 @@ const ICE = {
         if (payload.to !== myId) return;
         const pc = pcRef.current;
         if (pc && callRef.current.status === "calling" && payload.sdp) {
+          stopSound("ringback");
           peerUidRef.current = payload.from ?? null;
           pc.setRemoteDescription(new RTCSessionDescription(payload.sdp)).catch(() => {});
           pendingIceRef.current.forEach((c) => pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {}));
@@ -793,6 +795,20 @@ const ICE = {
       if (remoteVideoRef.current) remoteVideoRef.current.srcObject = event.streams[0];
       if (remoteAudioRef.current) remoteAudioRef.current.srcObject = event.streams[0];
     };
+
+    let connectedSoundPlayed = false;
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === "connected" && !connectedSoundPlayed) {
+        connectedSoundPlayed = true;
+        stopSound("ringback");
+        stopSound("incomingRingtone");
+        playSound("callConnected");
+      } else if (pc.connectionState === "failed") {
+        stopSound("ringback");
+        stopSound("incomingRingtone");
+        playSound("connectionLost");
+      }
+    };
   }
 
   async function startCall(chat: Chat, video: boolean) {
@@ -822,6 +838,8 @@ const ICE = {
         video,
         sdp: offer,
       });
+      playSound("callStart");
+      playSound("ringback", { loop: true, restart: true });
     } catch (error) {
       console.error("Не удалось начать звонок:", error);
       endCall(false);
@@ -832,6 +850,7 @@ const ICE = {
     const offer = incomingRef.current;
     if (!offer || !session) return;
 
+    stopSound("incomingRingtone");
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: !!offer.video });
       localStreamRef.current = stream;
@@ -865,6 +884,8 @@ const ICE = {
   }
 
   function declineCall() {
+    stopSound("incomingRingtone");
+    playSound("callRejected");
     const offer = incomingRef.current;
     if (offer) {
       sendSignal({ type: "hangup", chatId: offer.chatId, from: myUidRef.current ?? undefined, to: offer.from });
@@ -874,6 +895,11 @@ const ICE = {
   }
 
   function endCall(notify: boolean) {
+    const wasActive = callRef.current.status === "active" || call.status === "active";
+    stopSound("ringback");
+    stopSound("incomingRingtone");
+    if (wasActive) playSound("callEnd");
+
     if (notify && peerUidRef.current) {
       sendSignal({ type: "hangup", from: myUidRef.current ?? undefined, to: peerUidRef.current });
     }
@@ -894,12 +920,14 @@ const ICE = {
     const next = !callMuted;
     localStreamRef.current?.getAudioTracks().forEach((t) => (t.enabled = !next));
     setCallMuted(next);
+    playSound(next ? "microphoneOff" : "microphoneOn");
   }
 
   function toggleCallCam() {
     const next = !callCamOff;
     localStreamRef.current?.getVideoTracks().forEach((t) => (t.enabled = !next));
     setCallCamOff(next);
+    playSound(next ? "cameraOff" : "cameraOn");
   }
 
   useEffect(() => {
@@ -1514,7 +1542,10 @@ const ICE = {
 
         if (error) throw error;
 
-        if (data.session) setAuthNotice("Аккаунт успешно создан!");
+        if (data.session) {
+          setAuthNotice("Аккаунт успешно создан!");
+          playSound("loginSuccess");
+        }
         else setAuthNotice("Проверь почту и перейди по ссылке подтверждения аккаунта.");
 
         if (data.user) {
@@ -1533,6 +1564,7 @@ const ICE = {
       } else {
         const { error } = await supabase.auth.signInWithPassword({ email: authEmail.trim(), password: authPassword });
         if (error) throw error;
+        playSound("loginSuccess");
       }
     } catch (error) {
       setAuthError(error instanceof Error ? error.message : "Не удалось выполнить операцию.");
@@ -1602,29 +1634,37 @@ const ICE = {
 
   // ФАЙЛЫ СООБЩЕНИЙ
 
-  async function insertMessage(payload: { text: string; kind: string; file_path?: string }) {
-    if (activeId === null || !session) return;
+  async function insertMessage(payload: { text: string; kind: string; file_path?: string }): Promise<boolean> {
+    if (activeId === null || !session) return false;
     const { error } = await supabase.from("messages").insert({
       chat_id: activeId,
       user_id: session.user.id,
       ...payload,
     });
-    if (error) console.error("Не удалось отправить сообщение:", error.message);
+    if (error) {
+      console.error("Не удалось отправить сообщение:", error.message);
+      playSound("sendError");
+      return false;
+    }
+    return true;
   }
 
-  async function uploadMessage(kind: "voice" | "video" | "image" | "file", blob: Blob, ext: string, label: string) {
-    if (activeId === null || !session) return;
-    if (!canSend()) return;
+  async function uploadMessage(kind: "voice" | "video" | "image" | "file", blob: Blob, ext: string, label: string): Promise<boolean> {
+    if (activeId === null || !session) return false;
+    if (!canSend()) return false;
 
     const path = `${session.user.id}/${Date.now()}.${ext}`;
     const { error: uploadError } = await supabase.storage.from("timo-media").upload(path, blob);
 
     if (uploadError) {
       console.error("Не удалось загрузить файл:", uploadError.message);
-      return;
+      playSound("sendError");
+      return false;
     }
 
-    await insertMessage({ text: label, kind, file_path: path });
+    const sent = await insertMessage({ text: label, kind, file_path: path });
+    if (sent) playSound("fileSent");
+    return sent;
   }
 
   function pickAttachment(file: File | undefined | null) {
@@ -1653,7 +1693,8 @@ const ICE = {
     const ext = (file.name.split(".").pop() || "bin").toLowerCase();
     const label = kind === "image" ? "Фото" : kind === "video" ? "Видео" : JSON.stringify({ name: file.name, size: file.size });
 
-    await uploadMessage(kind, file, ext, label);
+    const sent = await uploadMessage(kind, file, ext, label);
+    if (!sent) return;
     URL.revokeObjectURL(pending.url);
     setPending(null);
   }
@@ -1668,8 +1709,11 @@ const ICE = {
     if (!text || activeId === null || !session) return;
     if (!canSend()) return;
 
-    await insertMessage({ text, kind: "text" });
-    setMessage("");
+    const sent = await insertMessage({ text, kind: "text" });
+    if (sent) {
+      playSound("messageOut");
+      setMessage("");
+    }
   }
 
   // СТИКЕРЫ
@@ -1690,8 +1734,11 @@ const ICE = {
     if (!canSend()) return;
     const { data: row } = await supabase.from("stickers").select("file_path").eq("id", st.id).maybeSingle();
     if (!row) return;
-    await insertMessage({ text: "Стикер", kind: "sticker", file_path: row.file_path });
-    setStickerPanelOpen(false);
+    const sent = await insertMessage({ text: "Стикер", kind: "sticker", file_path: row.file_path });
+    if (sent) {
+      playSound("reaction");
+      setStickerPanelOpen(false);
+    }
   }
 
   function wrapStickerText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
@@ -1814,6 +1861,7 @@ const ICE = {
       recorder.start();
       mediaRecorderRef.current = recorder;
       setRecording("audio");
+      playSound("voiceStart");
     } catch (error) {
       console.error("Нет доступа к микрофону:", error);
     }
@@ -1823,6 +1871,7 @@ const ICE = {
     const recorder = mediaRecorderRef.current;
     if (!recorder || recorder.state === "inactive") return;
     sendAfterStopRef.current = send;
+    if (send) playSound(recording === "video" ? "circleStop" : "voiceStop");
     recorder.stop();
     mediaRecorderRef.current = null;
     setRecording(null);
@@ -1885,6 +1934,7 @@ const ICE = {
       recorder.start();
       mediaRecorderRef.current = recorder;
       setRecording("video");
+      playSound("circleStart");
     } catch (error) {
       console.error("Запись не поддерживается:", error);
       setCircleError("Запись видео не поддерживается этим браузером.");
@@ -2118,10 +2168,41 @@ const ICE = {
                     </button>
 
                     <button type="button" onClick={() => {
-                      setSoundOn((v) => { const n = !v; try { localStorage.setItem("timo-sound", n ? "1" : "0"); } catch {} if (n) playBeep(); return n; });
+                      const next = !soundOn;
+                      setSoundOn(next);
+                      try { localStorage.setItem("timo-sound", next ? "1" : "0"); } catch {}
+                      saveSoundSettings({ enabled: next });
+                      if (next) playSound("messageIn", { restart: true });
+                      else stopAllSounds();
                     }} className={`mt-2 flex w-full items-center justify-between rounded-xl p-3 ${glassBtn}`}>
-                      <span>🔊 Звук сообщения</span><span>{soundOn ? "Включён" : "Выключен"}</span>
+                      <span>🔊 Звуки TIMO</span><span>{soundOn ? "Включены" : "Выключены"}</span>
                     </button>
+
+                    <div className={`mt-3 rounded-xl p-3 ${dark ? "bg-white/5" : "bg-white/50"}`}>
+                      <div className="mb-2 flex items-center justify-between text-sm">
+                        <label htmlFor="timo-sound-volume" className="font-medium">Громкость</label>
+                        <span className={secondary}>{soundVolume}%</span>
+                      </div>
+                      <input
+                        id="timo-sound-volume"
+                        type="range"
+                        min="0"
+                        max="100"
+                        step="1"
+                        value={soundVolume}
+                        disabled={!soundOn}
+                        onChange={(e) => {
+                          const value = Number(e.target.value);
+                          setSoundVolume(value);
+                          saveSoundSettings({ volume: value / 100 });
+                        }}
+                        className="w-full accent-orange-500 disabled:opacity-40"
+                      />
+                      <button type="button" disabled={!soundOn} onClick={() => playSound("messageIn", { restart: true })}
+                        className={`mt-3 w-full rounded-xl px-3 py-2 text-xs font-bold ${glassBtn} disabled:opacity-40`}>
+                        ▶ Проверить звучание
+                      </button>
+                    </div>
                   </div>
 
                   {/* ЗАКРЫТЫЕ ЧАТЫ */}
